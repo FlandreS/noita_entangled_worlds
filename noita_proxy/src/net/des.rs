@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, sync::Arc};
 
 use bitcode::{Decode, Encode};
 use rstar::{RTree, primitives::GeomWithData};
@@ -13,9 +13,10 @@ use crate::bookkeeping::save_state::{SaveState, SaveStateEntry};
 
 use super::omni::OmniPeerId;
 
-#[derive(Encode, Decode, Default)]
-struct EntityStorage {
-    entities: FxHashMap<Gid, FullEntityData>,
+#[derive(Clone, Encode, Decode, Default)]
+pub(crate) struct EntityStorage {
+    /// Shared, so that everything can be copied quickly for a checkpoint.
+    entities: FxHashMap<Gid, Arc<FullEntityData>>,
 }
 
 impl SaveStateEntry for EntityStorage {
@@ -79,7 +80,7 @@ impl DesManager {
                 self.authority.insert(full_entity_data.gid, source);
                 self.entity_storage
                     .entities
-                    .insert(full_entity_data.gid, full_entity_data);
+                    .insert(full_entity_data.gid, full_entity_data.into());
             }
             UpdateOrUpload::Update(update) => {
                 let UpdatePosition {
@@ -100,6 +101,7 @@ impl DesManager {
                 }
                 self.remove_gid_from_tree(gid);
                 if let Some(entity) = self.entity_storage.entities.get_mut(&gid) {
+                    let entity = Arc::make_mut(entity);
                     entity.pos = pos;
                     entity.is_charmed = is_charmed;
                     entity.hp = hp;
@@ -121,7 +123,7 @@ impl DesManager {
                     self.entity_storage
                         .entities
                         .entry(gid)
-                        .and_modify(|data| data.wand = wand);
+                        .and_modify(|data| Arc::make_mut(data).wand = wand);
                 }
             }
             DesToProxy::DeleteEntity(gid, ent) => {
@@ -154,7 +156,12 @@ impl DesManager {
                     .drain_within_distance(pos.as_array(), i64::from(radius).pow(2))
                 {
                     let gid = point.data;
-                    if let Some(entity) = self.entity_storage.entities.get(&gid).cloned() {
+                    if let Some(entity) = self
+                        .entity_storage
+                        .entities
+                        .get(&gid)
+                        .map(|e| (**e).clone())
+                    {
                         self.authority.insert(gid, source);
                         auths.push(entity)
                     } else {
@@ -182,7 +189,12 @@ impl DesManager {
                     return;
                 }
                 self.remove_gid_from_tree(gid);
-                if let Some(entity) = self.entity_storage.entities.get(&gid).cloned() {
+                if let Some(entity) = self
+                    .entity_storage
+                    .entities
+                    .get(&gid)
+                    .map(|e| (**e).clone())
+                {
                     //info!("Transferring authority over entity from {source:?} to {peer_id:?}");
                     self.authority.insert(gid, peer_id.into());
                     self.pending_messages
@@ -212,6 +224,10 @@ impl DesManager {
 
     pub(crate) fn pending_messages(&mut self) -> Vec<(OmniPeerId, ProxyToDes)> {
         mem::take(&mut self.pending_messages)
+    }
+
+    pub(crate) fn storage(&self) -> &EntityStorage {
+        &self.entity_storage
     }
 
     pub(crate) fn stored_entity_count(&self) -> usize {

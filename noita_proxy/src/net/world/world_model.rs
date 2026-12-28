@@ -32,7 +32,8 @@ pub(crate) struct WorldModel {
 /// Kinda close to ChunkDelta, but doesn't assume we know anything about the chunk.
 #[derive(Debug, Encode, Decode, Clone)]
 pub(crate) struct ChunkData {
-    pub runs: Vec<PixelRun<CompactPixel>>,
+    /// Shared, so that the whole world can be copied quickly for a checkpoint.
+    pub runs: Arc<Vec<PixelRun<CompactPixel>>>,
 }
 
 /// Contains a diff, only pixels that were updated, for a given chunk.
@@ -55,7 +56,7 @@ impl ChunkData {
             )
         }
         let runs = runner.build();
-        ChunkData { runs }
+        ChunkData { runs: runs.into() }
     }
 
     #[cfg(test)]
@@ -71,13 +72,13 @@ impl ChunkData {
             )
         }
         let runs = runner.build();
-        ChunkData { runs }
+        ChunkData { runs: runs.into() }
     }
 
     pub(crate) fn apply_to_chunk(&self, chunk: &mut Chunk) {
         let nil = CompactPixel(NonZeroU16::new(4095).unwrap());
         let mut offset = 0;
-        for run in &self.runs {
+        for run in self.runs.iter() {
             let len = (run.length as usize).min(CHUNK_AREA - offset);
             if len != run.length as usize {
                 warn!("Truncating over-long chunk data from peer");
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn over_long_runs_are_clamped() {
         let data = ChunkData {
-            runs: vec![
+            runs: Arc::new(vec![
                 PixelRun {
                     length: u32::MAX,
                     data: px(42),
@@ -388,7 +389,7 @@ mod tests {
                     length: u32::MAX,
                     data: px(43),
                 },
-            ],
+            ]),
         };
         let mut chunk = Chunk::default();
         data.apply_to_chunk(&mut chunk);
@@ -403,10 +404,10 @@ mod tests {
         });
 
         let mut target = ChunkData {
-            runs: vec![PixelRun {
+            runs: Arc::new(vec![PixelRun {
                 length: (CHUNK_SIZE * CHUNK_SIZE) as u32,
                 data: px(7),
-            }],
+            }]),
         };
         target.apply_delta(data);
     }

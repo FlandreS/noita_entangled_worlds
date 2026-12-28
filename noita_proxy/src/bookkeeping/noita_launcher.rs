@@ -66,19 +66,30 @@ pub(crate) fn is_noita_running_on_system() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return false;
     };
+    let own_pid = std::process::id();
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+        let pid = entry.file_name().to_string_lossy().parse::<u32>();
+        // We may have been given a path to noita.exe ourselves.
+        if pid.is_err() || pid == Ok(own_pid) {
             continue;
         }
-        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
-            let text = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
-            if text.contains("noita.exe") {
-                return true;
-            }
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline"))
+            && is_noita_cmdline(&cmdline)
+        {
+            return true;
         }
     }
     false
+}
+
+/// Matches Noita itself (under Wine) as well as the Proton wrappers around it, but not processes
+/// that merely mention it, like `grep noita.exe.log`.
+#[cfg(target_os = "linux")]
+fn is_noita_cmdline(cmdline: &[u8]) -> bool {
+    cmdline.split(|b| *b == 0).any(|arg| {
+        let file_name = arg.rsplit(|b| matches!(b, b'/' | b'\\')).next();
+        file_name.is_some_and(|name| name.eq_ignore_ascii_case(b"noita.exe"))
+    })
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -260,5 +271,20 @@ impl LaunchToken<'_> {
                 .spawn()
         };
         self.0.noita_process = child.ok();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::is_noita_cmdline;
+
+    #[test]
+    fn recognizes_noita_processes() {
+        assert!(is_noita_cmdline(b"Z:\\games\\Noita\\noita.exe\0"));
+        assert!(is_noita_cmdline(b"/proton\0run\0/games/Noita/Noita.exe\0"));
+        assert!(is_noita_cmdline(b"noita.exe\0-gamemode\x000\0"));
+        assert!(!is_noita_cmdline(b"tail\0/tmp/noita.exe.log\0"));
+        assert!(!is_noita_cmdline(b"./noita_proxy.x86_64\0"));
+        assert!(!is_noita_cmdline(b""));
     }
 }

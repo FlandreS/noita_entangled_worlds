@@ -1,5 +1,6 @@
 use audio::AudioManager;
 use bitcode::{Decode, Encode};
+use checkpoint::{Checkpointer, WorldSnapshot};
 use des::DesManager;
 use image::DynamicImage::ImageRgba8;
 use image::{ImageBuffer, Rgba, RgbaImage};
@@ -23,7 +24,7 @@ use std::{
     io::{self},
     net::{SocketAddr, TcpListener},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use world::{NoitaWorldUpdate, WorldManager};
 
@@ -44,6 +45,7 @@ use shared::des::ProxyToDes;
 use tangled::Reliability;
 use tracing::{error, info, warn};
 mod audio;
+pub(crate) mod checkpoint;
 mod des;
 pub mod messages;
 mod proxy_opt;
@@ -76,6 +78,12 @@ pub(crate) fn ws_encode_mod(peer: OmniPeerId, data: &[u8]) -> NoitaInbound {
 #[derive(Encode, Decode)]
 pub(crate) struct RunInfo {
     pub(crate) seed: u64,
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl SaveStateEntry for RunInfo {
@@ -389,6 +397,8 @@ pub fn push_combat_log_entry(log: &mut VecDeque<CombatLogEntry>, entry: CombatLo
 pub struct NetManagerInit {
     pub my_nickname: String,
     pub save_state: SaveState,
+    /// Where to put periodic checkpoints, if they should be made at all.
+    pub checkpoint_dir: Option<PathBuf>,
     pub cosmetics: (bool, bool, bool),
     pub paths: NetManagerPaths,
     pub player_png_desc: PlayerPngDesc,
@@ -726,6 +736,8 @@ impl NetManager {
         let mut last_world_flush = Instant::now();
         let mut last_diag_refresh = Instant::now();
         let mut noita_updates_in_window: u32 = 0;
+        let mut checkpointer =
+            Checkpointer::new(self.init_settings.checkpoint_dir.clone(), unix_secs());
         while self.continue_running.load(Ordering::Relaxed) {
             if let Some(k) = kind
                 && let Some(n) = self.peer.lobby_id()
@@ -883,6 +895,16 @@ impl NetManager {
             }
 
             if last_diag_refresh.elapsed() >= Duration::from_millis(500) {
+                checkpointer.update(unix_secs(), &self.init_settings.save_state, || {
+                    is_host.then(|| WorldSnapshot {
+                        run_info: RunInfo {
+                            seed: self.settings.lock().unwrap().seed,
+                        },
+                        chunks: state.world.get_chunks(),
+                        entities: state.des.storage().clone(),
+                        flags: state.flags.clone(),
+                    })
+                });
                 let elapsed_secs = last_diag_refresh.elapsed().as_secs_f32().max(0.001);
                 let updates_per_sec =
                     (noita_updates_in_window as f32 / elapsed_secs).round() as u32;

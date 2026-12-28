@@ -69,7 +69,29 @@ After that, just start a new Noita game on everyone's PCs, and you should be in 
  - "New Game" - you're joining a multiplayer run you haven't joined before.
  - "Continue" - you're reconnecting to a multiplayer run that you've joined before and hasn't ended yet.
 
-Using the same save file for multiplayer and singleplayer isn't something that should be done.
+## Save slots and backups
+
+The "Save Slots" panel in the main menu keeps every multiplayer group separate from the others and from your single-player worlds. Create a slot per group, and select it before hosting or joining.
+
+With "Protect single-player saves" enabled (the default), starting Noita from the proxy:
+ - backs up your single-player worlds (all of Noita's own save slots, `save00` to `save06`),
+ - loads the worlds of the selected slot,
+ - and puts your single-player worlds back once you left the lobby and closed Noita.
+
+Every player does this for themselves, so everyone in a lobby should have it enabled. Unlocks and stats are shared between all worlds. Noita has to be started with the button in the proxy for this to work.
+
+"Backups..." lists older versions of your slots and single-player worlds, which are made automatically whenever they're swapped, reset or deleted. You can also create named backups there, which are kept until you delete them.
+
+### Checkpoints
+
+While playing, every proxy makes a checkpoint every 10 minutes, at the same time for all players (at :00, :10, :20, ...). The host's contains the shared world and their character, everyone else's contains their character. The last hour of play is kept.
+
+To roll back after something went wrong:
+ 1. Everyone leaves the lobby and closes Noita.
+ 2. Everyone selects their slot, opens "Backups...", and rolls back to the checkpoint with the same time. Times are shown in UTC, so that they're the same in every timezone.
+ 3. The host creates the lobby again, and everyone starts Noita and chooses "Continue" or "New Game", as the proxy said after rolling back.
+
+If the proxy or the computer of the host crashed, the "Save Slots" panel offers the latest checkpoint. If the shared world can't be loaded when hosting, the proxy asks what to do instead of starting over with an empty world, and keeps the damaged files.
 
 ## Global perks
 

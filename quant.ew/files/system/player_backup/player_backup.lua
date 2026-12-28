@@ -485,6 +485,71 @@ local function backup_matches_run(snap)
     return true, nil
 end
 
+local function get_world_state_component()
+    local world = GameGetWorldStateEntity()
+    if world == nil or world == 0 then
+        return nil
+    end
+    return EntityGetFirstComponentIncludingDisabled(world, "WorldStateComponent")
+end
+
+-- State of the run that only exists in Noita's own save, which can be older than the backup (or
+-- missing, after going back to a checkpoint).
+local function collect_world_state()
+    local ok, state = pcall(function()
+        local com = get_world_state_component()
+        if com == nil then
+            return nil
+        end
+        local orbs = {}
+        for _, orb in ipairs(ComponentGetValue2(com, "orbs_found_thisrun") or {}) do
+            orbs[#orbs + 1] = orb
+        end
+        local materials = {}
+        for _, material in ipairs(ComponentGetValue2(com, "changed_materials") or {}) do
+            materials[#materials + 1] = material
+        end
+        return {
+            orbs = orbs,
+            materials = materials,
+            fungal_iteration = tonumber(GlobalsGetValue("fungal_shift_iteration", "0")) or 0,
+        }
+    end)
+    return ok and state or nil
+end
+
+-- Returns whether any orbs were given.
+local function restore_world_state(state)
+    local com = get_world_state_component()
+    if type(state) ~= "table" or com == nil then
+        return false
+    end
+    if type(state.materials) == "table" then
+        local current = ComponentGetValue2(com, "changed_materials") or {}
+        for i = #current + 1, #state.materials - 1, 2 do
+            local from = CellFactory_GetType(state.materials[i])
+            local to = CellFactory_GetType(state.materials[i + 1])
+            if from ~= -1 and to ~= -1 then
+                ConvertMaterialEverywhere(from, to)
+            end
+        end
+    end
+    local iteration = tonumber(state.fungal_iteration) or 0
+    if iteration > (tonumber(GlobalsGetValue("fungal_shift_iteration", "0")) or 0) then
+        GlobalsSetValue("fungal_shift_iteration", tostring(iteration))
+    end
+    if type(state.orbs) == "table" and ctx.cap.orb_sync ~= nil then
+        local found = ComponentGetValue2(com, "orbs_found_thisrun") or {}
+        for _, orb in ipairs(state.orbs) do
+            if not table.contains(found, orb) then
+                ctx.cap.orb_sync.give_orbs(state.orbs)
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function restore_from_raw(raw, force)
     local ent = ctx.my_player and ctx.my_player.entity
     if ent == nil or not EntityGetIsAlive(ent) then
@@ -587,6 +652,21 @@ local function restore_from_raw(raw, force)
 
     if snap.hp ~= nil and snap.max_hp ~= nil and snap.max_hp > 0 then
         util.set_ent_health(ent, { math.max(snap.hp, math.min(2 / 5, snap.max_hp)), snap.max_hp })
+    end
+
+    if not force and not restore_dead then
+        local ok, gave_orbs = pcall(restore_world_state, snap.world)
+        if not ok then
+            print("Crash backup: failed to restore world state: " .. tostring(gave_orbs))
+        elseif gave_orbs and snap.hp ~= nil and snap.max_hp ~= nil and snap.max_hp > 0 then
+            -- Picking up orbs can change health, but the backup already accounts for them.
+            async(function()
+                wait(60)
+                if EntityGetIsAlive(ent) and not is_local_player_dead(ent) then
+                    util.set_ent_health(ent, { math.max(snap.hp, math.min(2 / 5, snap.max_hp)), snap.max_hp })
+                end
+            end)
+        end
     end
 
     if not ctx.proxy_opt.share_gold and snap.money ~= nil then
@@ -712,6 +792,7 @@ local function write_backup(frame)
         items = items,
         spells = spells,
         perks = perks,
+        world = collect_world_state(),
     }
     send_snapshot(snap)
 end
@@ -798,6 +879,7 @@ local function save_on_death()
             items = items,
             spells = spells,
             perks = perks,
+            world = collect_world_state(),
         }
         send_snapshot(snap)
         return
