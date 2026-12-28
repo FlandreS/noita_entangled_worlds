@@ -301,7 +301,7 @@ impl Chunk {
             runner.put_pixel(self.compact_pixel(i))
         }
         let runs = runner.build();
-        ChunkData { runs }
+        ChunkData { runs: runs.into() }
     }
 
     /// Returns true if any pixel known in both chunks disagrees (material,

@@ -40,6 +40,10 @@ local function actual_orbs_update(found_orbs)
     last_orb_count = GameGetOrbCountThisRun()
 end
 
+ctx.cap.orb_sync = {
+    give_orbs = actual_orbs_update,
+}
+
 rpc.opts_reliable()
 function rpc.update_orbs(found_orbs)
     if ctx.rpc_peer_id ~= ctx.host_id and not ctx.is_host then

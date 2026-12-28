@@ -29,6 +29,7 @@ use eframe::egui::{
 use crate::{
     AudioSettings, DefaultSettings, GameSettings, ImageMap, NetManStopOnDrop, PlayerAppearance,
     bookkeeping::{
+        checkpoints::Checkpoint,
         mod_manager,
         noita_launcher::{
             LaunchTokenResult, NoitaLauncher, is_child_running, is_noita_running_on_system,
@@ -59,6 +60,8 @@ use crate::{
 };
 use crate::{DEFAULT_PORT, lang::LANGS};
 
+mod save_slots_ui;
+
 fn default_true() -> bool {
     true
 }
@@ -79,6 +82,7 @@ enum AppState {
     SelfUpdate,
     LangPick,
     GogModeIssue(LobbyCode),
+    DamagedSave(save_slots_ui::DamagedSave),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,6 +203,9 @@ pub struct App {
     noita_launched_this_session: bool,
     save_slot_status: Option<String>,
     slot_ui_action: SlotUiAction,
+    backups_ui: save_slots_ui::BackupsUi,
+    /// Everyone who was in the current lobby at some point.
+    session_players: Vec<String>,
     self_update: SelfUpdateManager,
     lobby_id_field: String,
     args: Args,
@@ -213,6 +220,9 @@ pub struct App {
     preset_name_buf: String,
     slot_summaries_cache: HashMap<String, SlotSummary>,
     slot_summaries_refreshed: Option<Instant>,
+    /// Of the active slot, refreshed along with the summaries.
+    checkpoints: Vec<Checkpoint>,
+    unsaved_checkpoint: Option<Checkpoint>,
     running_on_steamdeck: bool,
     copied_lobby: bool,
     my_lobby_kind: LobbyKind,
@@ -317,6 +327,8 @@ impl App {
             .clone()
             .unwrap_or_else(|| save_slots.active_proxy_dir());
         let run_save_state = SaveState::new(&active_save_state_path);
+        // If we were closed while a slot was mounted, restore single-player as soon as possible.
+        let restore_pending = save_slots.is_singleplayer_vaulted();
         let player_image = if let Some(path) = &paths.noita_quantew_player_spritesheet
             && path.exists()
         {
@@ -343,9 +355,11 @@ impl App {
             run_save_state,
             detached_noita_process: None,
             last_sys_noita_check: None,
-            noita_launched_this_session: false,
+            noita_launched_this_session: restore_pending,
             save_slot_status: None,
             slot_ui_action: SlotUiAction::None,
+            backups_ui: Default::default(),
+            session_players: Vec::new(),
             player_image,
             end_run_button: EndRunButton::default(),
             appearance,
@@ -355,6 +369,8 @@ impl App {
             preset_name_buf: String::new(),
             slot_summaries_cache: HashMap::new(),
             slot_summaries_refreshed: None,
+            checkpoints: Vec::new(),
+            unsaved_checkpoint: None,
             running_on_steamdeck,
             copied_lobby: true,
             my_lobby_kind,
@@ -433,6 +449,13 @@ impl App {
         NetManagerInit {
             my_nickname,
             save_state: self.run_save_state.clone(),
+            checkpoint_dir: match &self.custom_save_state_override {
+                Some(_) => None,
+                None => Some(
+                    self.save_slots
+                        .checkpoints_dir(self.save_slots.active_slot_id()),
+                ),
+            },
             cosmetics,
             paths,
             player_png_desc: PlayerPngDesc {
@@ -467,6 +490,7 @@ impl App {
         self.show_invite_friends = false;
         self.invite_filter.clear();
         self.invited_friends.clear();
+        self.session_players.clear();
         self.online_friends_refreshed = None;
         self.combat_log_filters.player = None;
         netman.set_world_sync_preset(self.app_saved_state.world_sync_preset);
@@ -483,6 +507,12 @@ impl App {
     }
 
     fn start_server(&mut self) {
+        if !self.show_damaged_save_instead(save_slots_ui::HostVia::Ip) {
+            self.start_server_unchecked();
+        }
+    }
+
+    fn start_server_unchecked(&mut self) {
         let bind_addr = SocketAddr::new("::".parse().unwrap(), DEFAULT_PORT);
         let peer = Peer::host(bind_addr, None).unwrap();
         let netman = NetManager::new(
@@ -535,6 +565,12 @@ impl App {
     }
 
     fn start_steam_host(&mut self) {
+        if !self.show_damaged_save_instead(save_slots_ui::HostVia::Steam) {
+            self.start_steam_host_unchecked();
+        }
+    }
+
+    fn start_steam_host_unchecked(&mut self) {
         let lobby_type = if self.app_saved_state.public_lobby {
             steamworks::LobbyType::Public
         } else if self.app_saved_state.allow_friends {
@@ -644,9 +680,10 @@ impl App {
                 |ui| {
                     filled_group(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                            self.show_save_slots_panel(ui);
-                        });
+                        ScrollArea::vertical()
+                            .id_salt("save_slots_panel")
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.show_save_slots_panel(ui));
                     });
                 },
             );
@@ -727,6 +764,8 @@ impl App {
                 },
             );
         });
+
+        self.show_backups_window(ctx);
 
         if self.show_lobby_list {
             let mut connect_to = None;
@@ -1211,11 +1250,14 @@ impl App {
         }
     }
 
-    fn reload_active_save_state(&mut self) {
-        let path = self
-            .custom_save_state_override
+    fn active_save_state_path(&self) -> PathBuf {
+        self.custom_save_state_override
             .clone()
-            .unwrap_or_else(|| self.save_slots.active_proxy_dir());
+            .unwrap_or_else(|| self.save_slots.active_proxy_dir())
+    }
+
+    fn reload_active_save_state(&mut self) {
+        let path = self.active_save_state_path();
         self.run_save_state = SaveState::new(&path);
         self.slot_summaries_refreshed = None;
     }
@@ -1233,6 +1275,9 @@ impl App {
             let summary = self.save_slots.slot_summary(&slot.id, noita_save);
             self.slot_summaries_cache.insert(slot.id.clone(), summary);
         }
+        let active_id = self.save_slots.active_slot_id();
+        self.checkpoints = self.save_slots.checkpoints(active_id);
+        self.unsaved_checkpoint = self.save_slots.unsaved_checkpoint(active_id);
         self.slot_summaries_refreshed = Some(Instant::now());
     }
 
@@ -1277,7 +1322,10 @@ impl App {
         if matches!(self.state, AppState::ConnectedLobby { .. }) {
             return;
         }
-        if self.noita_launched_this_session && !self.is_any_noita_running(false) {
+        if self.noita_launched_this_session
+            && self.paths.noita_save.is_some()
+            && !self.is_any_noita_running(false)
+        {
             self.noita_launched_this_session = false;
             if self.save_slots.is_singleplayer_vaulted() {
                 self.try_restore_singleplayer();
@@ -1308,7 +1356,7 @@ impl App {
             .deactivate_and_restore_singleplayer(&noita_save)
         {
             Ok(true) => {
-                self.save_slot_status = Some("Restored single-player save00.".to_string());
+                self.save_slot_status = Some("Restored single-player saves.".to_string());
             }
             Ok(false) => {}
             Err(err) => {
@@ -1361,7 +1409,10 @@ impl App {
                         .get(&slot.id)
                         .cloned()
                         .unwrap_or_default();
-                    let label = format_slot_label(&slot.name, &summary);
+                    let mut label = format_slot_label(&slot.name, &summary);
+                    if let Some(session) = &slot.last_session {
+                        label += &format!(" - {}", save_slots_ui::describe_session(session));
+                    }
                     if ui.selectable_label(slot.id == active_id, label).clicked()
                         && slot.id != active_id
                     {
@@ -1370,10 +1421,7 @@ impl App {
                 }
             });
 
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_secs = save_slots_ui::now_secs();
         let mut meta_parts = Vec::new();
         if let Some(seed) = active_summary.seed {
             meta_parts.push(format!("Seed: {seed}"));
@@ -1388,6 +1436,10 @@ impl App {
             ui.small("Fresh slot - ready for a new run");
         } else {
             ui.small(meta_parts.join("  |  "));
+        }
+        if let Some(session) = &self.save_slots.active_slot().last_session {
+            let session = save_slots_ui::describe_session(session);
+            ui.small(format!("Last played: {session}"));
         }
 
         if let Some(new_id) = newly_selected {
@@ -1433,7 +1485,8 @@ impl App {
                 match self.save_slots.reset_slot(&id) {
                     Ok(()) => {
                         self.reload_active_save_state();
-                        self.save_slot_status = Some("Slot run cleared.".to_string());
+                        self.save_slot_status =
+                            Some("Slot run cleared (moved to backups).".to_string());
                     }
                     Err(err) => {
                         self.save_slot_status = Some(format!("Reset failed: {err}"));
@@ -1459,7 +1512,8 @@ impl App {
                 match self.save_slots.delete_slot(&id) {
                     Ok(()) => {
                         self.reload_active_save_state();
-                        self.save_slot_status = Some("Slot deleted.".to_string());
+                        self.save_slot_status =
+                            Some("Slot deleted (moved to backups).".to_string());
                     }
                     Err(err) => {
                         self.save_slot_status = Some(err.to_string());
@@ -1495,11 +1549,11 @@ impl App {
         ui.add_space(6.0);
         ui.checkbox(
             &mut self.app_saved_state.protect_singleplayer_save,
-            "Protect single-player save (save00)",
+            "Protect single-player saves",
         )
         .on_hover_text(
-            "Automatically backs up your single-player save00 run files when launching Noita from the proxy, \
-             mounts the selected slot's save, and restores single-player when Noita exits. \
+            "Automatically backs up your single-player worlds when launching Noita from the proxy, \
+             loads the selected slot's worlds, and restores single-player when Noita exits. \
              Your persistent unlocks/progress stay shared. (Disable Steam Cloud for Noita if it conflicts.)",
         );
         ui.checkbox(
@@ -1511,6 +1565,8 @@ impl App {
              in mod_config.xml when Noita exits so vanilla single-player & achievements stay untouched.",
         );
 
+        self.show_local_saves_section(ui);
+
         if let Some(marker) = self.save_slots.active_session().cloned() {
             let mounted_name = self
                 .save_slots
@@ -1520,7 +1576,7 @@ impl App {
             ui.add_space(4.0);
             ui.colored_label(
                 Color32::YELLOW,
-                format!("Single-player save is backed up (slot '{mounted_name}' is in save00)."),
+                format!("Slot '{mounted_name}' is loaded in Noita, single-player is backed up."),
             );
             if self.is_any_noita_running(false) {
                 ui.label("Waiting for Noita to close to restore automatically...");
@@ -1537,6 +1593,7 @@ impl App {
     }
 
     fn show_lobby(&mut self, ctx: &Context) {
+        self.record_slot_session();
         let AppState::ConnectedLobby {
             netman,
             noita_launcher,
@@ -1756,7 +1813,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(format!("Save slot: {}", self.save_slots.active_slot().name));
                         if self.app_saved_state.protect_singleplayer_save {
-                            ui.small("(single-player save00 protected)");
+                            ui.small("(single-player saves protected)");
+                        } else {
+                            ui.small("(single-player saves NOT protected)");
                         }
                     });
                     ui.horizontal(|ui| {
@@ -1827,43 +1886,34 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
-                    if accept_local && !local_connected {
+                    let assign_world_first = accept_local
+                        && !local_connected
+                        && save_slots_ui::show_unclaimed_runs_prompt(
+                            ui,
+                            &mut self.save_slots,
+                            &self.app_saved_state,
+                            &self.paths,
+                            &mut self.save_slot_status,
+                        );
+                    if assign_world_first {
+                        // The prompt replaces the start button.
+                    } else if accept_local && !local_connected {
+                        let slot_fits =
+                            save_slots_ui::show_slot_host_check(ui, &self.save_slots, netman);
                         match noita_launcher.launch_token() {
                             LaunchTokenResult::Ok(mut token) => {
-                                let start_auto = self.can_start_automatically
+                                let start_auto = slot_fits
+                                    && self.can_start_automatically
                                     && self.app_saved_state.start_game_automatically;
                                 if start_auto || ui.button(tr("launcher_start_game")).clicked() {
                                     self.can_start_automatically = false;
-                                    let ready = if self.app_saved_state.protect_singleplayer_save {
-                                        if let Some(noita_save) = self.paths.noita_save.as_deref() {
-                                            match self.save_slots.activate_slot_for_launch(noita_save)
-                                            {
-                                                Ok(()) => {
-                                                    self.save_slot_status = Some(format!(
-                                                        "Mounted slot '{}' (single-player save backed up)",
-                                                        self.save_slots.active_slot().name
-                                                    ));
-                                                    true
-                                                }
-                                                Err(err) => {
-                                                    error!(
-                                                        "Failed to prepare save slot for launch: {err}"
-                                                    );
-                                                    self.save_slot_status = Some(format!(
-                                                        "Failed to backup save00: {err}"
-                                                    ));
-                                                    false
-                                                }
-                                            }
-                                        } else {
-                                            warn!(
-                                                "Noita save path unknown; skipping save00 single-player protection"
-                                            );
-                                            true
-                                        }
-                                    } else {
-                                        true
-                                    };
+                                    let result = save_slots_ui::prepare_saves_for_launch(
+                                        &mut self.save_slots,
+                                        &self.app_saved_state,
+                                        &self.paths,
+                                    );
+                                    let ready = result.is_ok();
+                                    self.save_slot_status = Some(result.unwrap_or_else(|e| e));
                                     if ready {
                                         if self.app_saved_state.auto_disable_mod_for_sp
                                             && let Some(save) = self.paths.noita_save.as_deref()
@@ -2417,6 +2467,7 @@ impl eframe::App for App {
                     self.start_connect_step_2(peer);
                 }
             }
+            AppState::DamagedSave(_) => self.show_damaged_save(ctx),
             AppState::GogModeIssue(target_lobby) => {
                 let mut button_back = false;
                 let mut button_restart = false;

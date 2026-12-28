@@ -1,11 +1,16 @@
-## Local's Entangled World v1.6.46
+## Local's Entangled World v1.6.47
 
-Fixed `RefCell already borrowed` error in `chest_sync.lua` so chests stay properly synced and their wand/spell/item drops are truly clientside:
+Save slots that also cover single-player, and checkpoints to roll back to:
 
-- **Fixed Clientside Chest Drops (`chest_sync.lua`)**:
-  - Removed the re-entrant `CrossCall` → `ewext.notrack` call inside `chest_sync.lua:init` (which ran while `ewext`'s `ExtState` `RefCell` was borrowed, preventing both drop tagging and chest cleanup).
-  - Chest drops (wands, spells, and pickable items) are now tagged directly in Lua (`ew_no_enemy_sync`, `ew_personal_wand`, and `item_notify.lua`), wrapped in `pcall` before `EntityKill(entity_id)`, so chests open and despawn in sync while each player sees only their own drops (and dropping/throwing an item still shares it with teammates).
-- Includes all `v1.6.45`–`v1.6.23` changes (Apotheosis Void & timed Tinker Everywhere/buff revive fixes; 2× highest living teammate HP % zombie scaling; Synced Co-op Pause; Team Combat Log with outgoing damage, scoreboard & filters; Apotheosis Attunium teammate homing fix; polymorph pre-spawn guard; dead-entity guards in `apply_init`/`init_remote_entity`; Chaos/Greed Die wrapper fix; `ComponentGetValue2` nil-rejection & stale `EntityManager` retry; Fungal Shift fixes; Continue inventory protection; persistent run seeds & seed reconciliation; Steam lobby invites; crash backup `is_dead` fix; Holy Mountain exit tinkering restriction; auto-disable mod for single-player; Local's Entangled World branding; and Steam P2P stability).
+- **Save slots**:
+  - Starting Noita from the proxy backs up all of your single-player worlds (`save00` to `save06`), loads the worlds of the selected slot, and puts your own worlds back afterwards. This needs "Protect single-player saves" to be enabled.
+  - Automatic and named backups of slots and single-player worlds, in the new "Backups..." window.
+  - Warns when the selected slot was last played with a different host.
+- **Checkpoints**:
+  - Made every 10 minutes while playing, at the same time for all players. The last hour of play is kept.
+  - To roll back, everyone restores the checkpoint with the same time in "Backups...".
+  - The crash backup now also contains orbs and fungal shifts.
+- **Damaged worlds**: if the shared world can't be loaded, the proxy asks what to do instead of starting over with an empty world, and keeps the damaged files.
 
 ## Installation
 

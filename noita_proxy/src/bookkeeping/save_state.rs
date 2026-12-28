@@ -1,8 +1,10 @@
 use std::{
-    fs, io,
+    collections::HashSet,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{self, AtomicBool},
     },
     time::UNIX_EPOCH,
@@ -10,7 +12,11 @@ use std::{
 
 use tracing::{error, info, warn};
 
+use super::local_saves::rename;
 use crate::net::RunInfo;
+
+pub const PLAYER_BACKUP: &str = "player_backup.dat";
+pub const PLAYER_BACKUP_META: &str = "player_backup.meta";
 
 pub trait SaveStateEntry: bitcode::Encode + bitcode::DecodeOwned {
     const FILENAME: &'static str;
@@ -25,6 +31,51 @@ pub struct PlayerBackupMeta {
 
 struct SaveStateInner {
     game_started: AtomicBool,
+    /// Entries whose file exists but couldn't be loaded, so it must not be overwritten.
+    unreadable: Mutex<HashSet<&'static str>>,
+}
+
+pub(crate) fn file_name<D: SaveStateEntry>() -> String {
+    format!("{}.bit", D::FILENAME)
+}
+
+pub(crate) fn encode_entry<D: SaveStateEntry>(data: &D) -> Vec<u8> {
+    lz4_flex::compress_prepend_size(&bitcode::encode(data))
+}
+
+/// Returns `None` if the file doesn't exist, and an error if there is one that can't be loaded.
+pub(crate) fn read_entry<D: SaveStateEntry>(path: &Path) -> io::Result<Option<D>> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let data = lz4_flex::decompress_size_prepended(&data).map_err(io::Error::other)?;
+    bitcode::decode(&data).map(Some).map_err(io::Error::other)
+}
+
+/// Makes sure that there's always either the old or the new version of the file, even if we crash
+/// or lose power.
+fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    rename(&tmp, path)
+}
+
+/// Moves a damaged file out of the way without losing it.
+fn set_aside(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let target = (1..)
+        .map(|n| path.with_extension(format!("damaged{n}")))
+        .find(|p| !p.exists())
+        .expect("range is infinite");
+    warn!("Keeping damaged file as {}", target.display());
+    rename(path, &target)
 }
 
 /// Allows persisting extra run state (like chunks). Cleared between runs.
@@ -54,42 +105,52 @@ impl SaveState {
             path,
             inner: Arc::new(SaveStateInner {
                 game_started: false.into(),
+                unreadable: Default::default(),
             }),
         }
     }
 
     pub(crate) fn save<D: SaveStateEntry>(&self, data: &D) {
-        if !self.inner.game_started.load(atomic::Ordering::SeqCst) {
+        if !self.is_game_started() {
             info!("Skipping save of {}, game not started yet", D::FILENAME);
             return;
         }
 
         let path = self.path_for_filename(D::FILENAME);
-        let encoded = bitcode::encode(data);
-        let compressed = lz4_flex::compress_prepend_size(&encoded);
-        if let Err(err) = fs::write(&path, compressed) {
-            error!("Error while saving to {:?}: {err}", D::FILENAME);
+        let was_unreadable = self.inner.unreadable.lock().unwrap().contains(D::FILENAME);
+        if was_unreadable {
+            if let Err(err) = set_aside(&path) {
+                error!(
+                    "Not saving {:?}, it would replace a damaged file: {err}",
+                    path
+                );
+                return;
+            }
+            self.inner.unreadable.lock().unwrap().remove(D::FILENAME);
         }
-        info!("Saved {}", path.display());
+        match write_synced(&path, &encode_entry(data)) {
+            Ok(()) => info!("Saved {}", path.display()),
+            Err(err) => error!("Error while saving to {:?}: {err}", D::FILENAME),
+        }
     }
 
     pub(crate) fn load<D: SaveStateEntry>(&self) -> Option<D> {
-        let path = self.path_for_filename(D::FILENAME);
-        let data = fs::read(&path)
-            .inspect_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    info!("No save for {}, no need to load anything", D::FILENAME)
-                } else {
-                    warn!("Could not read {:?}: {err}", D::FILENAME)
-                }
-            })
-            .ok()?;
-        let data = lz4_flex::decompress_size_prepended(&data)
-            .inspect_err(|err| warn!("Could not decompress {:?}: {err}", D::FILENAME))
-            .ok()?;
-        bitcode::decode(&data)
-            .inspect_err(|err| error!("Could not decode {:?}: {err}", D::FILENAME))
-            .ok()
+        match read_entry(&self.path_for_filename(D::FILENAME)) {
+            Ok(Some(data)) => Some(data),
+            Ok(None) => {
+                info!("No save for {}, no need to load anything", D::FILENAME);
+                None
+            }
+            Err(err) => {
+                error!("Could not load {:?}: {err}", D::FILENAME);
+                self.inner.unreadable.lock().unwrap().insert(D::FILENAME);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn is_game_started(&self) -> bool {
+        self.inner.game_started.load(atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn mark_game_started(&self) {
@@ -102,6 +163,7 @@ impl SaveState {
         self.inner
             .game_started
             .store(false, atomic::Ordering::SeqCst);
+        self.inner.unreadable.lock().unwrap().clear();
         fs::remove_dir_all(&self.path).ok();
         fs::create_dir_all(&self.path).ok();
         self.clear_player_backup();
@@ -158,14 +220,28 @@ impl SaveState {
         let _ = fs::remove_file(self.player_backup_meta_path());
     }
 
+    /// Copies the character backup, if there is one, using the same names as in a slot.
+    pub(crate) fn copy_player_backup(&self, dir: &Path) -> io::Result<bool> {
+        let path = self.player_backup_path();
+        if !path.exists() {
+            return Ok(false);
+        }
+        fs::copy(path, dir.join(PLAYER_BACKUP))?;
+        let meta = self.player_backup_meta_path();
+        if meta.exists() {
+            fs::copy(meta, dir.join(PLAYER_BACKUP_META))?;
+        }
+        Ok(true)
+    }
+
     fn player_backup_path(&self) -> PathBuf {
         let base = self.path.parent().unwrap_or(&self.path);
-        base.join("player_backup.dat")
+        base.join(PLAYER_BACKUP)
     }
 
     fn player_backup_meta_path(&self) -> PathBuf {
         let base = self.path.parent().unwrap_or(&self.path);
-        base.join("player_backup.meta")
+        base.join(PLAYER_BACKUP_META)
     }
 
     fn path_for_filename(&self, filename: &str) -> PathBuf {

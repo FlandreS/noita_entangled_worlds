@@ -1,7 +1,10 @@
 /// Contains modules related to self updates and automatic mod setup.
+pub mod checkpoints;
+pub mod local_saves;
 pub mod mod_manager;
 pub mod noita_launcher;
 pub mod releases;
+pub mod save_backups;
 pub mod save_paths;
 pub mod save_slots;
 pub mod save_state;

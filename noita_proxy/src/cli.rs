@@ -167,6 +167,7 @@ fn cli_setup(
     let netmaninit = NetManagerInit {
         my_nickname,
         save_state: run_save_state,
+        checkpoint_dir: None,
         cosmetics,
         paths,
         player_png_desc: PlayerPngDesc {
