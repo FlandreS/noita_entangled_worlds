@@ -53,6 +53,7 @@ rodio = "0.21.0"
 opus = "0.3.0"
 rubato = "0.16.1"
 directories = "6.0.0"
+fs4 = "0.13.1"
 #fundsp = {version = "0.20.0", default-features = false, features = ["std"]}
 
 [target.'cfg(windows)'.dependencies]

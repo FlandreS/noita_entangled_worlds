@@ -473,7 +473,8 @@ impl NetManager {
     }
 
     pub fn toggle_coop_pause(&self) {
-        self.coop_pause_toggle_requested.store(true, Ordering::Relaxed);
+        self.coop_pause_toggle_requested
+            .store(true, Ordering::Relaxed);
     }
 
     fn apply_coop_pause(

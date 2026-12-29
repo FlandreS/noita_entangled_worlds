@@ -4,7 +4,7 @@ use eframe::{
     NativeOptions,
     egui::{IconData, ViewportBuilder},
 };
-use noita_proxy::{App, connect_cli, host_cli, parse_args_from_env, paths};
+use noita_proxy::{AppLauncher, connect_cli, host_cli, parse_args_from_env, paths};
 use std::{
     backtrace, fs,
     fs::File,
@@ -130,7 +130,7 @@ async fn main() {
                     .with_title("Local's Entangled World Proxy"),
                 ..Default::default()
             },
-            Box::new(|cc| Ok(Box::new(App::new(cc, args)))),
+            Box::new(|cc| Ok(Box::new(AppLauncher::new(cc, args)))),
         )
         .unwrap()
     }
