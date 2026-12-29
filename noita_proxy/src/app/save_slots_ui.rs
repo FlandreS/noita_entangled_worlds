@@ -10,11 +10,12 @@ use crate::{
     NetManStopOnDrop,
     bookkeeping::{
         checkpoints::Checkpoint,
-        local_saves::NativeRun,
+        local_saves::{NativeRun, format_size},
         noita_launcher::is_noita_running_on_system,
         save_backups::{Backup, BackupSource},
         save_slots::{
-            MAX_AUTO_BACKUPS, ResumeWith, SaveSlotManager, SlotSession, format_relative_age,
+            MAX_AUTO_BACKUPS, MIN_AUTO_BACKUPS, ResumeWith, SaveSlotManager, SlotSession,
+            format_relative_age,
         },
     },
     net::checkpoint::damaged_world_files,
@@ -100,57 +101,15 @@ pub(super) fn describe_session(session: &SlotSession) -> String {
     parts.join(", ")
 }
 
-fn format_size(bytes: u64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
-    } else {
-        format!("{mb:.1} MB")
-    }
-}
-
-/// Puts the active slot's worlds in place for launching Noita. Returns a message for the user.
-pub(super) fn prepare_saves_for_launch(
-    save_slots: &mut SaveSlotManager,
-    settings: &AppSavedState,
-    paths: &Paths,
-) -> Result<String, String> {
-    // If a slot is still mounted, the swap has to be carried through even when protection was
-    // turned off since. Otherwise this session would end up in the wrong slot.
-    if !settings.protect_singleplayer_save && !save_slots.is_singleplayer_vaulted() {
-        return Ok("Playing without save protection: local Noita saves were not backed up.".into());
-    }
-    let Some(noita_save) = paths.noita_save.as_deref() else {
-        warn!("Noita save path unknown; cannot protect single-player saves");
-        return Err(
-            "Noita's save folder was not found, so your single-player saves can't be \
-                    backed up. Choose it in the Save Slots panel, or turn protection off."
-                .into(),
-        );
-    };
-    if save_slots.needs_swap_for_launch() && is_noita_running_on_system() {
-        return Err("Noita is already running. Close it, so that saves can be swapped.".into());
-    }
-    match save_slots.activate_slot_for_launch(noita_save) {
-        Ok(()) => Ok(format!(
-            "Mounted slot '{}' (single-player saves backed up)",
-            save_slots.active_slot().name
-        )),
-        Err(err) => {
-            error!("Failed to prepare save slot for launch: {err}");
-            Err(format!("Failed to swap saves: {err}"))
-        }
-    }
-}
-
 /// Asks who a world left over from an unprotected session belongs to. Returns `true` while the
-/// game must not be launched because the question is still open.
+/// game must not be launched because the question is still open. The answer is for
+/// [`App::claim_world`].
 pub(super) fn show_unclaimed_runs_prompt(
     ui: &mut Ui,
-    save_slots: &mut SaveSlotManager,
+    save_slots: &SaveSlotManager,
     settings: &AppSavedState,
     paths: &Paths,
-    status: &mut Option<String>,
+    answer: &mut Option<Option<&'static str>>,
 ) -> bool {
     let Some(noita_save) = paths.noita_save.as_deref() else {
         return false;
@@ -163,7 +122,6 @@ pub(super) fn show_unclaimed_runs_prompt(
         return false;
     }
     let slot = save_slots.active_slot().name.clone();
-    let mut answer = None;
     ui.group(|ui| {
         ui.colored_label(WARNING, "Which of these worlds belongs to this save slot?");
         ui.label(format!(
@@ -173,24 +131,14 @@ pub(super) fn show_unclaimed_runs_prompt(
         ui.horizontal_wrapped(|ui| {
             for run in &runs {
                 if ui.button(describe_run(run)).clicked() {
-                    answer = Some(Some(run.save));
+                    *answer = Some(Some(run.save));
                 }
             }
             if ui.button("None, all are single-player").clicked() {
-                answer = Some(None);
+                *answer = Some(None);
             }
         });
     });
-    if let Some(save) = answer {
-        *status = if is_noita_running_on_system() {
-            Some(NOITA_RUNNING.to_string())
-        } else {
-            save_slots
-                .claim_live_run(noita_save, save)
-                .err()
-                .map(|err| format!("Failed to assign the world: {err}"))
-        };
-    }
     true
 }
 
@@ -243,6 +191,79 @@ pub(super) fn show_slot_host_check(
 }
 
 impl App {
+    /// Puts the active slot's worlds in place for launching Noita. Once that's done,
+    /// `ready_to_launch` gets set.
+    pub(super) fn prepare_saves_for_launch(&mut self) {
+        let is_vaulted = self.save_slots.is_singleplayer_vaulted();
+        // If a slot is still mounted, the swap has to be carried through even when protection was
+        // turned off since. Otherwise this session would end up in the wrong slot.
+        let without_swap = if self.is_extra_instance {
+            Some("Another proxy is open: local Noita saves are not swapped by this one.")
+        } else if !self.app_saved_state.protect_singleplayer_save && !is_vaulted {
+            Some("Playing without save protection: local Noita saves were not backed up.")
+        } else {
+            None
+        };
+        if let Some(status) = without_swap {
+            self.save_slot_status = Some(status.to_string());
+            self.ready_to_launch = true;
+            self.egui_ctx.request_repaint();
+            return;
+        }
+        let Some(noita_save) = self.paths.noita_save.clone() else {
+            warn!("Noita save path unknown; cannot protect single-player saves");
+            self.save_slot_status = Some(
+                "Noita's save folder was not found, so your single-player saves can't be backed \
+                 up. Choose it in the Save Slots panel, or turn protection off."
+                    .to_string(),
+            );
+            return;
+        };
+        if self.save_slots.needs_swap_for_launch() && is_noita_running_on_system() {
+            self.save_slot_status =
+                Some("Noita is already running. Close it, so that saves can be swapped.".into());
+            return;
+        }
+        self.start_save_job(
+            "Loading the save slot...",
+            move |slots| slots.activate_slot_for_launch(&noita_save),
+            |app, result| {
+                app.ready_to_launch = result.is_ok();
+                app.save_slot_status = Some(match result {
+                    Ok(()) => format!(
+                        "Mounted slot '{}' (single-player saves backed up)",
+                        app.save_slots.active_slot().name
+                    ),
+                    Err(err) => {
+                        error!("Failed to prepare save slot for launch: {err}");
+                        format!("Failed to swap saves: {err}")
+                    }
+                });
+            },
+        );
+    }
+
+    /// Moves a world from Noita's save folder to the active slot, or records that none of them
+    /// belong to it.
+    pub(super) fn claim_world(&mut self, save: Option<&'static str>) {
+        let Some(noita_save) = self.paths.noita_save.clone() else {
+            return;
+        };
+        if is_noita_running_on_system() {
+            self.save_slot_status = Some(NOITA_RUNNING.to_string());
+            return;
+        }
+        self.start_save_job(
+            "Moving the world to the save slot...",
+            move |slots| slots.claim_live_run(&noita_save, save),
+            |app, result| {
+                app.save_slot_status = result
+                    .err()
+                    .map(|err| format!("Failed to assign the world: {err}"));
+            },
+        );
+    }
+
     /// Remembers who is in this lobby once Noita is connected.
     pub(super) fn record_slot_session(&mut self) {
         let AppState::ConnectedLobby { netman, .. } = &self.state else {
@@ -304,7 +325,13 @@ impl App {
             return;
         };
 
-        if !self.app_saved_state.protect_singleplayer_save {
+        if self.is_extra_instance {
+            ui.colored_label(
+                WARNING,
+                "Another proxy is open and responsible for the saves, so this one doesn't swap or \
+                 back up any.",
+            );
+        } else if !self.app_saved_state.protect_singleplayer_save {
             ui.colored_label(
                 WARNING,
                 "Protection is off: slots only store multiplayer data, and your single-player \
@@ -376,7 +403,7 @@ impl App {
             let mut keep = self.save_slots.auto_backups_to_keep();
             ui.label("Automatic backups to keep for each slot and for single-player:");
             if ui
-                .add(DragValue::new(&mut keep).range(0..=MAX_AUTO_BACKUPS))
+                .add(DragValue::new(&mut keep).range(MIN_AUTO_BACKUPS..=MAX_AUTO_BACKUPS))
                 .on_hover_text(
                     "Made whenever saves are swapped, reset, deleted or replaced. \
                      Named backups are kept until you delete them.",
@@ -457,38 +484,49 @@ impl App {
         }
     }
 
-    /// Returns whether it worked, the user is told either way.
-    fn restore_checkpoint(&mut self, id: u64) -> bool {
+    fn restore_checkpoint(&mut self, id: u64) {
         if self.is_system_noita_running(true) {
             self.save_slot_status = Some(NOITA_RUNNING.to_string());
-            return false;
+            return;
         }
         let slot_id = self.save_slots.active_slot_id().to_string();
-        let dir = self.save_slots.checkpoint_dir(&slot_id, id);
-        let result = if damaged_world_files(&dir.join("proxy")).is_empty() {
-            self.save_slots.restore_checkpoint(&slot_id, id)
-        } else {
-            Err(io::Error::other("This checkpoint is damaged, try another"))
-        };
-        let restored = result.is_ok();
-        self.save_slot_status = Some(match result {
-            // Without protection, Noita's folder still contains the world from after the
-            // checkpoint.
-            Ok(ResumeWith::Continue) if self.app_saved_state.protect_singleplayer_save => {
-                "Rolled back. Start Noita from the lobby, and choose Continue.".to_string()
-            }
-            Ok(_) => {
-                "Rolled back. Start Noita from the lobby, and choose New Game (not Continue): \
-                 your progress is restored once you're in the world."
-                    .to_string()
-            }
-            Err(err) => {
-                error!("Failed to restore checkpoint {id}: {err}");
-                format!("Rolling back failed: {err}")
-            }
-        });
-        self.reload_active_save_state();
-        restored
+        self.start_save_job(
+            "Rolling back...",
+            move |slots| {
+                let dir = slots.checkpoint_dir(&slot_id, id);
+                if !damaged_world_files(&dir.join("proxy")).is_empty() {
+                    return Err(io::Error::other("This checkpoint is damaged, try another"));
+                }
+                slots.restore_checkpoint(&slot_id, id)
+            },
+            move |app, result| {
+                if result.is_ok() {
+                    app.leave_damaged_save();
+                }
+                app.save_slot_status = Some(match result {
+                    // Without protection, Noita's folder still contains the world from after the
+                    // checkpoint.
+                    Ok(ResumeWith::Continue) if app.app_saved_state.protect_singleplayer_save => {
+                        "Rolled back. Start Noita from the lobby, and choose Continue.".to_string()
+                    }
+                    Ok(_) => "Rolled back. Start Noita from the lobby, and choose New Game (not \
+                              Continue): your progress is restored once you're in the world."
+                        .to_string(),
+                    Err(err) => {
+                        error!("Failed to restore checkpoint {id}: {err}");
+                        format!("Rolling back failed: {err}")
+                    }
+                });
+                app.reload_active_save_state();
+            },
+        );
+    }
+
+    /// Goes back to the main menu once a damaged save was replaced.
+    fn leave_damaged_save(&mut self) {
+        if matches!(self.state, AppState::DamagedSave(_)) {
+            self.state = AppState::Connect;
+        }
     }
 
     /// Checks the shared world before hosting. Hosting with an unreadable one would silently start
@@ -590,36 +628,43 @@ impl App {
         match choice {
             None => {}
             Some(Choice::Back) => self.state = AppState::Connect,
-            Some(Choice::Checkpoint(id)) => {
-                if self.restore_checkpoint(id) {
-                    self.state = AppState::Connect;
-                }
-            }
+            Some(Choice::Checkpoint(id)) => self.restore_checkpoint(id),
             Some(Choice::Backup(id)) => {
-                if let Some(backup) = damaged.backup.clone().filter(|b| b.id == id)
-                    && self.run_backup_action(&backup, BackupAction::Restore)
-                {
-                    self.state = AppState::Connect;
+                if let Some(backup) = damaged.backup.clone().filter(|b| b.id == id) {
+                    self.run_backup_action(&backup, BackupAction::Restore);
                 }
             }
             Some(Choice::StartAnyway) => {
                 // With a custom save location, the files are set aside when saving instead.
-                if self.custom_save_state_override.is_none() {
-                    let slot_id = self.save_slots.active_slot_id().to_string();
-                    let files = damaged.files.clone();
-                    if let Err(err) = self.save_slots.discard_damaged_files(&slot_id, &files) {
-                        self.save_slot_status =
-                            Some(format!("Failed to keep a copy of the damaged files: {err}"));
-                        return;
-                    }
-                    self.reload_active_save_state();
+                if self.custom_save_state_override.is_some() {
+                    self.host_despite_damage(host_via);
+                    return;
                 }
-                self.state = AppState::Connect;
-                match host_via {
-                    HostVia::Ip => self.start_server_unchecked(),
-                    HostVia::Steam => self.start_steam_host_unchecked(),
-                }
+                let slot_id = self.save_slots.active_slot_id().to_string();
+                let files = damaged.files.clone();
+                self.start_save_job(
+                    "Keeping a copy of the damaged files...",
+                    move |slots| slots.discard_damaged_files(&slot_id, &files),
+                    move |app, result| match result {
+                        Ok(()) => {
+                            app.reload_active_save_state();
+                            app.host_despite_damage(host_via);
+                        }
+                        Err(err) => {
+                            app.save_slot_status =
+                                Some(format!("Failed to keep a copy of the damaged files: {err}"));
+                        }
+                    },
+                );
             }
+        }
+    }
+
+    fn host_despite_damage(&mut self, host_via: HostVia) {
+        self.state = AppState::Connect;
+        match host_via {
+            HostVia::Ip => self.start_server_unchecked(),
+            HostVia::Steam => self.start_steam_host_unchecked(),
         }
     }
 
@@ -682,60 +727,78 @@ impl App {
             return;
         }
         let name = std::mem::take(&mut self.backups_ui.name);
-        let result = match (single_player, self.paths.noita_save.as_deref()) {
-            (true, Some(root)) => self.save_slots.backup_singleplayer(root, &name),
-            (true, None) => Err(io::Error::other("Noita's save folder was not found")),
-            (false, root) => {
-                let slot_id = self.save_slots.active_slot_id().to_string();
-                self.save_slots.backup_slot(root, &slot_id, &name)
-            }
-        };
-        self.save_slot_status = Some(match result {
-            Ok(()) => "Backup created.".to_string(),
-            Err(err) => {
-                error!("Backup failed: {err}");
-                self.backups_ui.name = name;
-                format!("Backup failed: {err}")
-            }
-        });
+        let noita_save = self.paths.noita_save.clone();
+        self.start_save_job(
+            "Creating a backup...",
+            move |slots| {
+                let result = match (single_player, noita_save.as_deref()) {
+                    (true, Some(root)) => slots.backup_singleplayer(root, &name),
+                    (true, None) => Err(io::Error::other("Noita's save folder was not found")),
+                    (false, root) => {
+                        let slot_id = slots.active_slot_id().to_string();
+                        slots.backup_slot(root, &slot_id, &name)
+                    }
+                };
+                (result, name)
+            },
+            |app, (result, name)| {
+                app.save_slot_status = Some(match result {
+                    Ok(()) => "Backup created.".to_string(),
+                    Err(err) => {
+                        error!("Backup failed: {err}");
+                        app.backups_ui.name = name;
+                        format!("Backup failed: {err}")
+                    }
+                });
+            },
+        );
     }
 
-    /// Returns whether it worked, the user is told either way.
-    fn run_backup_action(&mut self, backup: &Backup, action: BackupAction) -> bool {
+    fn run_backup_action(&mut self, backup: &Backup, action: BackupAction) {
         let is_sp = backup.meta.source == BackupSource::SinglePlayer;
         if action != BackupAction::Delete && self.is_system_noita_running(true) {
             self.save_slot_status = Some(NOITA_RUNNING.to_string());
-            return false;
+            return;
         }
-        let result = match (action, self.paths.noita_save.as_deref()) {
-            (BackupAction::Delete, _) => self.save_slots.delete_backup(&backup.id),
-            (_, Some(root)) if is_sp => {
-                let with_progress = self.backups_ui.with_progress
-                    && self.save_slots.backup_has_progress(&backup.id);
-                self.save_slots
-                    .restore_singleplayer_backup(root, &backup.id, with_progress)
-            }
-            (_, None) if is_sp => Err(io::Error::other("Noita's save folder was not found")),
-            _ => self
-                .save_slots
-                .restore_slot_backup(&backup.id, action == BackupAction::RestoreAsNew),
+        let id = backup.id.clone();
+        let with_progress = self.backups_ui.with_progress;
+        let noita_save = self.paths.noita_save.clone();
+        let label = match action {
+            BackupAction::Delete => "Deleting the backup...",
+            BackupAction::Restore | BackupAction::RestoreAsNew => "Restoring the backup...",
         };
-        let succeeded = result.is_ok();
-        self.save_slot_status = Some(match result {
-            Ok(()) if action == BackupAction::Delete => "Backup deleted.".to_string(),
-            Ok(()) if is_sp => "Single-player backup restored.".to_string(),
-            Ok(()) => format!(
-                "Backup restored, selected slot '{}'.",
-                self.save_slots.active_slot().name
-            ),
-            Err(err) => {
-                error!("Backup action failed: {err}");
-                format!("Failed: {err}")
-            }
-        });
-        if action != BackupAction::Delete {
-            self.reload_active_save_state();
-        }
-        succeeded
+        self.start_save_job(
+            label,
+            move |slots| match (action, noita_save.as_deref()) {
+                (BackupAction::Delete, _) => slots.delete_backup(&id),
+                (_, Some(root)) if is_sp => {
+                    let with_progress = with_progress && slots.backup_has_progress(&id);
+                    slots.restore_singleplayer_backup(root, &id, with_progress)
+                }
+                (_, None) if is_sp => Err(io::Error::other("Noita's save folder was not found")),
+                _ => slots.restore_slot_backup(&id, action == BackupAction::RestoreAsNew),
+            },
+            move |app, result| {
+                let succeeded = result.is_ok();
+                app.save_slot_status = Some(match result {
+                    Ok(()) if action == BackupAction::Delete => "Backup deleted.".to_string(),
+                    Ok(()) if is_sp => "Single-player backup restored.".to_string(),
+                    Ok(()) => format!(
+                        "Backup restored, selected slot '{}'.",
+                        app.save_slots.active_slot().name
+                    ),
+                    Err(err) => {
+                        error!("Backup action failed: {err}");
+                        format!("Failed: {err}")
+                    }
+                });
+                if action != BackupAction::Delete {
+                    app.reload_active_save_state();
+                    if succeeded {
+                        app.leave_damaged_save();
+                    }
+                }
+            },
+        );
     }
 }

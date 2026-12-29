@@ -5,7 +5,7 @@ use std::{
     thread::JoinHandle,
 };
 
-pub use app::App;
+pub use app::AppLauncher;
 pub use cli::{Args, connect_cli, host_cli, parse_args_from_env};
 pub use util::{lang, steam_helper};
 

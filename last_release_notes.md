@@ -6,6 +6,8 @@ Save slots that also cover single-player, and checkpoints to roll back to:
   - Starting Noita from the proxy backs up all of your single-player worlds (`save00` to `save06`), loads the worlds of the selected slot, and puts your own worlds back afterwards. This needs "Protect single-player saves" to be enabled.
   - Automatic and named backups of slots and single-player worlds, in the new "Backups..." window.
   - Warns when the selected slot was last played with a different host.
+  - Large worlds are copied in the background, after checking that there's enough free disk space.
+  - The proxy can only be opened once, so that two of them can't swap the same saves. Additional ones are possible if "Don't use a predetermined port" is enabled, but leave saves alone.
 - **Checkpoints**:
   - Made every 10 minutes while playing, at the same time for all players. The last hour of play is kept.
   - To roll back, everyone restores the checkpoint with the same time in "Backups...".

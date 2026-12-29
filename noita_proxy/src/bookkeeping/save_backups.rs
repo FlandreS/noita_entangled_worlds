@@ -47,6 +47,7 @@ pub struct Backup {
     pub meta: BackupMeta,
 }
 
+#[derive(Clone)]
 pub struct BackupStore {
     dir: PathBuf,
     /// Newest first.

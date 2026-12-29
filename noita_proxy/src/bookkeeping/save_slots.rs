@@ -16,10 +16,10 @@ use tracing::{error, info, warn};
 use super::{
     checkpoints::{Checkpoint, CheckpointStore},
     local_saves::{
-        self, NATIVE_SAVES, NativeRun, captured_saves, clear_run, copy_dir, copy_entries,
-        migrate_legacy_save00, mount_bundle, mtime_secs, recover_replaced_path, remove_path,
-        rename, replace_path, runs_in, same_file, same_runs, snapshot_live, staging_path,
-        write_atomic,
+        self, NATIVE_SAVES, NativeRun, captured_saves, clear_run, copy_dir, copy_entries, dir_size,
+        ensure_disk_space, migrate_legacy_save00, mount_bundle, mtime_secs, recover_replaced_path,
+        remove_path, rename, replace_path, runs_in, same_file, same_runs, snapshot_live,
+        staging_path, worlds_size, write_atomic,
     },
     save_backups::{Backup, BackupSource, BackupStore},
 };
@@ -30,6 +30,9 @@ use crate::{
 
 const WORLD_CHUNKS: &str = "world_chunks.bit";
 const DEFAULT_AUTO_BACKUPS: usize = 3;
+/// Resetting, deleting and restoring rely on what they replace ending up in an automatic backup, so
+/// these can't be turned off completely.
+pub const MIN_AUTO_BACKUPS: usize = 1;
 pub const MAX_AUTO_BACKUPS: usize = 20;
 
 /// Who a slot was last played with, to help picking the right one.
@@ -138,6 +141,7 @@ fn parse_world_state_orbs(world_state_path: &Path) -> Option<u32> {
     Some(section.matches("<primitive").count() as u32)
 }
 
+#[derive(Clone)]
 pub struct SaveSlotManager {
     root_dir: PathBuf,
     manifest: SaveSlotManifest,
@@ -159,7 +163,7 @@ impl SaveSlotManager {
         }
 
         let manifest_path = root_dir.join("manifest.ron");
-        let manifest = if manifest_path.exists() {
+        let mut manifest = if manifest_path.exists() {
             match fs::read_to_string(&manifest_path)
                 .ok()
                 .and_then(|s| ron::from_str::<SaveSlotManifest>(&s).ok())
@@ -190,6 +194,11 @@ impl SaveSlotManager {
             m
         };
 
+        // Older versions allowed 0.
+        manifest.auto_backups_to_keep = manifest
+            .auto_backups_to_keep
+            .clamp(MIN_AUTO_BACKUPS, MAX_AUTO_BACKUPS);
+
         let active_session = Self::load_active_session_from(&root_dir);
         let backups = BackupStore::new(root_dir.join("backups"));
 
@@ -210,6 +219,11 @@ impl SaveSlotManager {
         migrate_legacy_save00(&manager.root_dir.join("singleplayer_backup"), &vault);
         manager.save_manifest();
         manager
+    }
+
+    /// Loads everything from disk again.
+    pub fn reload(&self) -> Self {
+        Self::new(&self.root_dir, None)
     }
 
     fn default_manifest() -> SaveSlotManifest {
@@ -373,6 +387,17 @@ impl SaveSlotManager {
         ron::from_str::<ActiveSessionMarker>(&content)
             .inspect_err(|err| error!("Failed to parse the active session marker: {err}"))
             .ok()
+    }
+
+    /// The marker on disk is what counts, in case something else swapped the saves meanwhile.
+    fn refresh_active_session(&mut self) {
+        if !Self::active_session_path(&self.root_dir).exists() {
+            if self.active_session.take().is_some() {
+                warn!("Single-player worlds were already restored by someone else");
+            }
+        } else if let Some(marker) = Self::load_active_session_from(&self.root_dir) {
+            self.active_session = Some(marker);
+        }
     }
 
     fn write_active_session(&mut self, slot_id: &str, phase: SwapPhase) -> io::Result<()> {
@@ -610,6 +635,7 @@ impl SaveSlotManager {
         fs::create_dir_all(noita_save_root.join("save00"))?;
         let slot_id = self.manifest.active_slot_id.clone();
         let vault = self.vault_dir();
+        self.refresh_active_session();
 
         if self.active_session.is_some() {
             // Single-player worlds are already safely vaulted; NEVER overwrite them.
@@ -618,7 +644,18 @@ impl SaveSlotManager {
                 info!("Slot '{slot_id}' is already mounted");
                 return Ok(());
             }
+            if !vault.exists() {
+                error!("The single-player vault is missing, keeping the live worlds instead");
+                snapshot_live(noita_save_root, &vault, &NATIVE_SAVES, true)?;
+            }
         } else {
+            let live = worlds_size(noita_save_root);
+            let growth = worlds_size(&self.slot_worlds_dir(&slot_id)).saturating_sub(live);
+            let backup = live + local_saves::progress_size(noita_save_root);
+            // These are usually on the same disk, so ask for both.
+            ensure_disk_space(&self.root_dir, backup + growth)?;
+            ensure_disk_space(noita_save_root, growth)?;
+
             self.archive_vault("Recovered", false)?;
             snapshot_live(noita_save_root, &vault, &NATIVE_SAVES, true)?;
             info!("Backed up single-player worlds to {}", vault.display());
@@ -762,6 +799,8 @@ impl SaveSlotManager {
             .filter(|(secs, _)| *secs <= checkpoint_id)
             .max_by_key(|(secs, _)| *secs);
 
+        let worlds_len = save.as_ref().map_or(0, |(_, worlds)| dir_size(worlds));
+        ensure_disk_space(&self.root_dir, dir_size(&checkpoint) + worlds_len)?;
         let staged = staging_path(&self.root_dir.join("slots").join("restore"))?;
         remove_path(&staged)?;
         copy_entries(&checkpoint, &staged, |name| name != "meta.ron")?;
@@ -794,6 +833,7 @@ impl SaveSlotManager {
     pub fn discard_damaged_files(&mut self, slot_id: &str, files: &[String]) -> io::Result<()> {
         let dir = self.slot_dir(slot_id);
         let source = self.slot_source(slot_id);
+        ensure_disk_space(&self.root_dir, dir_size(&dir))?;
         self.backups
             .create("Damaged world", source, false, |data| copy_dir(&dir, data))?;
         let proxy = self.slot_proxy_dir(slot_id);
@@ -806,10 +846,13 @@ impl SaveSlotManager {
 
     /// Stores the mounted slot's worlds back into the slot and moves the single-player worlds from
     /// the vault back to Noita's save folder. Returns `false` if no slot was mounted.
+    ///
+    /// Without a vault there is nothing to put back, so Noita's save folder is left alone.
     pub fn deactivate_and_restore_singleplayer(
         &mut self,
         noita_save_root: &Path,
     ) -> io::Result<bool> {
+        self.refresh_active_session();
         let Some(marker) = self.active_session.clone() else {
             return Ok(false);
         };
@@ -817,7 +860,11 @@ impl SaveSlotManager {
 
         let vault = self.vault_dir();
         if !vault.exists() {
-            error!("The single-player vault is missing, continuing without one");
+            self.clear_active_session()?;
+            return Err(io::Error::other(
+                "the copy of your single-player worlds is missing. Noita's save folder was not \
+                 changed, look for an older copy in the backups",
+            ));
         }
         self.write_active_session(&marker.slot_id, SwapPhase::RestoringSingleplayer)?;
         fs::create_dir_all(noita_save_root.join("save00"))?;
@@ -851,8 +898,7 @@ impl SaveSlotManager {
 
     /// Backs up the stored state of a slot, unless it didn't change since the last backup.
     fn auto_backup_slot(&mut self, slot_id: &str) -> io::Result<()> {
-        let keep = self.manifest.auto_backups_to_keep;
-        if keep == 0 || !self.slot_has_data(slot_id) {
+        if !self.slot_has_data(slot_id) {
             return Ok(());
         }
         let dir = self.slot_dir(slot_id);
@@ -862,6 +908,7 @@ impl SaveSlotManager {
         {
             return Ok(());
         }
+        ensure_disk_space(&self.root_dir, dir_size(&dir))?;
         self.backups
             .create("Before session", source.clone(), true, |data| {
                 copy_dir(&dir, data)
@@ -901,7 +948,7 @@ impl SaveSlotManager {
 
     /// Takes effect for existing backups the next time an automatic backup is made.
     pub fn set_auto_backups_to_keep(&mut self, keep: usize) {
-        self.manifest.auto_backups_to_keep = keep.min(MAX_AUTO_BACKUPS);
+        self.manifest.auto_backups_to_keep = keep.clamp(MIN_AUTO_BACKUPS, MAX_AUTO_BACKUPS);
         self.save_manifest();
     }
 
@@ -910,6 +957,9 @@ impl SaveSlotManager {
     pub fn backup_singleplayer(&mut self, noita_save_root: &Path, name: &str) -> io::Result<()> {
         let vault = self.vault_dir();
         let vaulted = self.active_session.is_some();
+        let worlds_len = worlds_size(if vaulted { &vault } else { noita_save_root });
+        let progress_len = local_saves::progress_size(noita_save_root);
+        ensure_disk_space(&self.root_dir, worlds_len + progress_len)?;
         self.backups
             .create(name, BackupSource::SinglePlayer, false, |data| {
                 if vaulted {
@@ -939,6 +989,7 @@ impl SaveSlotManager {
             return Err(io::Error::other("This slot is empty"));
         }
         let dir = self.slot_dir(slot_id);
+        ensure_disk_space(&self.root_dir, dir_size(&dir))?;
         let source = self.slot_source(slot_id);
         self.backups
             .create(name, source, false, |data| copy_dir(&dir, data))?;
@@ -961,6 +1012,11 @@ impl SaveSlotManager {
         self.expect_backup(backup_id)?;
         let data = self.backups.data_dir(backup_id);
         let source = BackupSource::SinglePlayer;
+        let live = worlds_size(noita_save_root);
+        let growth = worlds_size(&data).saturating_sub(live);
+        let backup = live + local_saves::progress_size(noita_save_root);
+        ensure_disk_space(&self.root_dir, backup + growth)?;
+        ensure_disk_space(noita_save_root, growth)?;
         self.backups
             .create("Before restoring a backup", source.clone(), true, |dest| {
                 snapshot_live(noita_save_root, dest, &NATIVE_SAVES, true)
@@ -987,9 +1043,11 @@ impl SaveSlotManager {
             ));
         }
 
+        let data = self.backups.data_dir(backup_id);
+        ensure_disk_space(&self.root_dir, dir_size(&data))?;
         let staged = staging_path(&self.root_dir.join("slots").join("restore"))?;
         remove_path(&staged)?;
-        copy_dir(&self.backups.data_dir(backup_id), &staged)?;
+        copy_dir(&data, &staged)?;
 
         let slot_id = if as_new {
             self.create_slot(format!("{name} (restored)")).id
@@ -1875,6 +1933,147 @@ mod tests {
         mgr.discard_damaged_files("slot_1", &["run_info_v2.bit".to_string()])
             .unwrap();
         assert!(!mgr.slot_proxy_dir("slot_1").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replaced_data_is_always_backed_up() {
+        let root = temp_test_dir("min_backups");
+        let noita = root.join("noita");
+        let player = noita.join("save00/player.xml");
+        let mut mgr = SaveSlotManager::new(root.join("slots"), None);
+        // As stored by older versions.
+        mgr.manifest.auto_backups_to_keep = 0;
+        mgr.save_manifest();
+        let mut mgr = mgr.reload();
+        assert_eq!(mgr.auto_backups_to_keep(), MIN_AUTO_BACKUPS);
+        mgr.set_auto_backups_to_keep(0);
+        assert_eq!(mgr.auto_backups_to_keep(), MIN_AUTO_BACKUPS);
+
+        for delete in [false, true] {
+            let slot = mgr.create_slot("Group").id;
+            let stored = mgr.slot_worlds_dir(&slot).join("save00/player.xml");
+            write_file(&stored, "precious");
+            if delete {
+                mgr.delete_slot(&slot).unwrap();
+            } else {
+                mgr.reset_slot(&slot).unwrap();
+            }
+            assert!(!stored.exists());
+            let backup = mgr
+                .backups
+                .latest(&mgr.slot_source(&slot))
+                .unwrap()
+                .id
+                .clone();
+            mgr.restore_slot_backup(&backup, false).unwrap();
+            assert_eq!(fs::read_to_string(&stored).unwrap(), "precious");
+        }
+
+        write_file(&player, "old");
+        mgr.backup_singleplayer(&noita, "named").unwrap();
+        let named = mgr.backups.latest(&BackupSource::SinglePlayer).unwrap();
+        let named = named.id.clone();
+        write_file(&player, "current");
+        mgr.restore_singleplayer_backup(&noita, &named, false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&player).unwrap(), "old");
+        let replaced = mgr
+            .backups()
+            .iter()
+            .find(|b| b.meta.source == BackupSource::SinglePlayer && b.meta.automatic)
+            .unwrap();
+        let replaced = mgr.backup_data_dir(&replaced.id).join("save00/player.xml");
+        assert_eq!(fs::read_to_string(replaced).unwrap(), "current");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_restored_by_another_proxy_are_left_alone() {
+        let root = temp_test_dir("two_proxies");
+        let noita = root.join("noita");
+        let player = noita.join("save00/player.xml");
+        write_file(&player, "single-player");
+        let mut first = SaveSlotManager::new(root.join("slots"), None);
+        first.activate_slot_for_launch(&noita).unwrap();
+        write_file(&player, "multiplayer");
+
+        let mut second = first.reload();
+        assert!(second.deactivate_and_restore_singleplayer(&noita).unwrap());
+
+        // The first one still thinks that its slot is mounted.
+        assert!(first.is_singleplayer_vaulted());
+        assert!(!first.deactivate_and_restore_singleplayer(&noita).unwrap());
+        assert!(!first.is_singleplayer_vaulted());
+        assert_eq!(fs::read_to_string(&player).unwrap(), "single-player");
+        let stored = first.slot_worlds_dir("slot_1").join("save00/player.xml");
+        assert_eq!(fs::read_to_string(&stored).unwrap(), "multiplayer");
+
+        // The other way around: mounted by someone else.
+        first.activate_slot_for_launch(&noita).unwrap();
+        assert!(!second.is_singleplayer_vaulted());
+        second.activate_slot_for_launch(&noita).unwrap();
+        second.deactivate_and_restore_singleplayer(&noita).unwrap();
+        assert_eq!(fs::read_to_string(&player).unwrap(), "single-player");
+        assert_eq!(fs::read_to_string(&stored).unwrap(), "multiplayer");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_vault_never_clears_live_worlds() {
+        for phase in [
+            SwapPhase::Mounted,
+            SwapPhase::MountingSlot,
+            SwapPhase::RestoringSingleplayer,
+        ] {
+            let root = temp_test_dir("missing_vault");
+            let noita = root.join("noita");
+            let player = noita.join("save00/player.xml");
+            let mut mgr = SaveSlotManager::new(root.join("slots"), None);
+            let other = mgr.create_slot("Other").id;
+            mgr.select_slot("slot_1");
+            let lose_vault = |mgr: &mut SaveSlotManager| {
+                mgr.activate_slot_for_launch(&noita).unwrap();
+                write_file(&player, "live");
+                mgr.write_active_session("slot_1", phase).unwrap();
+                fs::remove_dir_all(mgr.vault_dir()).unwrap();
+            };
+
+            lose_vault(&mut mgr);
+            assert!(mgr.deactivate_and_restore_singleplayer(&noita).is_err());
+            assert_eq!(fs::read_to_string(&player).unwrap(), "live");
+            // It's not stuck, and only complains once.
+            assert!(!mgr.deactivate_and_restore_singleplayer(&noita).unwrap());
+
+            // Launching another slot keeps them as well.
+            lose_vault(&mut mgr);
+            mgr.select_slot(&other);
+            mgr.activate_slot_for_launch(&noita).unwrap();
+            assert!(!player.exists());
+            mgr.deactivate_and_restore_singleplayer(&noita).unwrap();
+            assert_eq!(fs::read_to_string(&player).unwrap(), "live");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn failed_snapshots_leave_nothing_behind() {
+        let root = temp_test_dir("failed_snapshot");
+        let noita = root.join("noita");
+        write_file(&noita.join("save00/player.xml"), "x");
+        // Can't be replaced, as its parent is a file.
+        write_file(&root.join("file"), "");
+        assert!(snapshot_live(&noita, &root.join("file/bundle"), &NATIVE_SAVES, false).is_err());
+
+        // Copying fails after the first files.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nowhere", noita.join("save00/broken")).unwrap();
+            let dest = root.join("bundle");
+            assert!(snapshot_live(&noita, &dest, &NATIVE_SAVES, false).is_err());
+            assert!(!dest.exists());
+            assert!(!staging_path(&dest).unwrap().exists());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

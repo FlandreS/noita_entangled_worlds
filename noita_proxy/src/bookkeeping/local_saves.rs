@@ -37,6 +37,9 @@ const PROGRESS_ENTRIES: &[&str] = &["persistent", "stats", "mod_config.xml"];
 
 const MOD_SETTINGS: &str = "mod_settings.bin";
 
+/// Copies are refused if they would leave less than this on the disk.
+const DISK_SPACE_RESERVE: u64 = 200 * 1024 * 1024;
+
 /// Noita rewrites all of these whenever it saves, so they identify the state of a world.
 const RUN_KEY_FILES: &[&str] = &["player.xml", "world_state.xml", "session_numbers.salakieli"];
 
@@ -113,18 +116,24 @@ pub fn snapshot_live(
 ) -> io::Result<()> {
     let staged = staging_path(dest)?;
     remove_path(&staged)?;
-    for save in scope {
-        let target = staged.join(save);
-        fs::create_dir_all(&target)?;
-        let live = noita_save_root.join(save);
-        if live.exists() {
-            copy_entries(&live, &target, |name| !is_shared_entry(name))?;
+    let copy = || {
+        for save in scope {
+            let target = staged.join(save);
+            fs::create_dir_all(&target)?;
+            let live = noita_save_root.join(save);
+            if live.exists() {
+                copy_entries(&live, &target, |name| !is_shared_entry(name))?;
+            }
         }
-    }
-    if with_progress {
-        copy_progress(noita_save_root, &staged)?;
-    }
-    replace_path(&staged, dest)
+        if with_progress {
+            copy_progress(noita_save_root, &staged)?;
+        }
+        replace_path(&staged, dest)
+    };
+    copy().inspect_err(|_| {
+        // Especially if the disk is full, don't keep half a copy around.
+        let _ = remove_path(&staged);
+    })
 }
 
 /// Copies unlocks, stats and the mod list into `bundle`.
@@ -309,6 +318,72 @@ pub fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Size of the worlds under `base` (Noita's save folder or a bundle).
+pub fn worlds_size(base: &Path) -> u64 {
+    let entries = NATIVE_SAVES
+        .into_iter()
+        .filter_map(|save| fs::read_dir(base.join(save)).ok())
+        .flatten()
+        .flatten();
+    entries
+        .filter(|entry| !is_shared_entry(&entry.file_name()))
+        .map(|entry| path_size(&entry.path()))
+        .sum()
+}
+
+/// Size of what [`copy_progress`] would copy.
+pub fn progress_size(noita_save_root: &Path) -> u64 {
+    let save00 = noita_save_root.join("save00");
+    PROGRESS_ENTRIES
+        .iter()
+        .map(|entry| path_size(&save00.join(entry)))
+        .sum()
+}
+
+fn path_size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => dir_size(path),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    }
+}
+
+pub fn format_size(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+/// Fails if `needed` more bytes don't comfortably fit on the disk that contains `dir`.
+pub fn ensure_disk_space(dir: &Path, needed: u64) -> io::Result<()> {
+    match fs4::available_space(dir) {
+        Ok(available) => check_disk_space(available, needed),
+        Err(err) => {
+            // Copying fails safely, so there is no need to give up here.
+            warn!("Could not get free space of {}: {err}", dir.display());
+            Ok(())
+        }
+    }
+}
+
+fn check_disk_space(available: u64, needed: u64) -> io::Result<()> {
+    let needed_with_reserve = needed.saturating_add(DISK_SPACE_RESERVE);
+    if needed == 0 || available >= needed_with_reserve {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::StorageFull,
+        format!(
+            "not enough free disk space ({} needed, {} free)",
+            format_size(needed_with_reserve),
+            format_size(available)
+        ),
+    ))
+}
+
 pub fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
     copy_entries(src, dst, |_| true)
 }
@@ -363,4 +438,45 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
         let _ = file.set_modified(modified);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_copies_that_would_fill_the_disk() {
+        assert!(check_disk_space(DISK_SPACE_RESERVE + 10, 10).is_ok());
+        // Nothing to copy is always fine.
+        assert!(check_disk_space(0, 0).is_ok());
+        let err = check_disk_space(DISK_SPACE_RESERVE + 9, 10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(check_disk_space(u64::MAX - 1, u64::MAX).is_err());
+
+        let dir = std::env::temp_dir();
+        assert!(ensure_disk_space(&dir, 1).is_ok());
+        assert!(ensure_disk_space(&dir, u64::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn sizes_only_count_what_gets_copied() {
+        let root = std::env::temp_dir().join(format!("ew_sizes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (path, len) in [
+            ("save00/player.xml", 1),
+            ("save00/world/a/b", 10),
+            ("save03/player.xml", 100),
+            ("save00/persistent/flags/x", 1000),
+            ("save00/mod_config.xml", 10_000),
+            ("save_shared/x", 100_000),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0; len]).unwrap();
+        }
+        assert_eq!(worlds_size(&root), 111);
+        assert_eq!(progress_size(&root), 11_000);
+        assert_eq!(worlds_size(&root.join("missing")), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

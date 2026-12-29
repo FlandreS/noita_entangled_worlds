@@ -19,4 +19,6 @@ NP_DISABLE_STEAM=1 NP_NOITA_ADDR=127.0.0.1:21252 cargo run --release # To start 
 NP_NOITA_ADDR=127.0.0.1:21252 wine noita.exe # To start Noita
 ```
 
+Only the first proxy swaps and backs up saves. Additional ones can only be opened if NP_NOITA_ADDR or the "Don't use a predetermined port" setting is used, and leave saves alone.
+
 You'll probably want to add NP_SKIP_MOD_CHECK=1 to disable automatic mod installation as well.
