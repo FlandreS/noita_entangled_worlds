@@ -1,6 +1,12 @@
-## Local's Entangled World v1.6.47
+## Local's Entangled World v1.6.48
 
-Save slots that also cover single-player, and checkpoints to roll back to:
+Makes the save slots from v1.6.47 safer:
+
+- Resetting or deleting a slot and restoring backups now always keep a backup, even if automatic backups were set to 0.
+- Opening the proxy twice can't mix up single-player and multiplayer worlds anymore.
+- Copying large worlds doesn't freeze the window anymore, and checks for enough free disk space first.
+
+New since v1.6.47: save slots that also cover single-player, and checkpoints to roll back to:
 
 - **Save slots**:
   - Starting Noita from the proxy backs up all of your single-player worlds (`save00` to `save06`), loads the worlds of the selected slot, and puts your own worlds back afterwards. This needs "Protect single-player saves" to be enabled.
@@ -13,7 +19,7 @@ Save slots that also cover single-player, and checkpoints to roll back to:
   - To roll back, everyone restores the checkpoint with the same time in "Backups...".
   - The crash backup now also contains orbs and fungal shifts.
 - **Damaged worlds**: if the shared world can't be loaded, the proxy asks what to do instead of starting over with an empty world, and keeps the damaged files.
-- Updates and the mod are now downloaded from `FlandreS/noita_entangled_worlds`. When coming from an older version, download this one manually once.
+- Updates and the mod are now downloaded from `FlandreS/noita_entangled_worlds`. When coming from a version before v1.6.47, download this one manually once.
 
 ## Installation
 
